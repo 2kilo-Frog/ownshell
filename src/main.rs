@@ -56,6 +56,56 @@ fn parse_redirects(args: Vec<String>) -> (Vec<String>, Redirects) {
     (clean_args, redirects)
 }
 
+/// glob 패턴을 실제 파일 경로 목록으로 전개하는 함수
+///
+/// 처리 방식:
+///   - *, ?, [ 중 하나라도 포함된 토큰만 glob 전개 대상으로 판별
+///   - glob::glob()으로 현재 디렉터리 기준 매칭 경로를 수집
+///   - 매칭 결과가 있으면 그 목록으로 교체, 없으면 원래 토큰 유지 (bash 기본 동작)
+///   - 잘못된 패턴이거나 glob 문자가 없는 토큰은 그대로 통과
+///
+/// 왜 별도 함수로 분리했는가:
+///   각 토큰이 1개 → N개로 늘어날 수 있어 단순 map보다 flat_map 구조가 필요하고,
+///   이 로직이 길어지면 main 루프 가독성을 해치기 때문에 함수로 캡슐화했습니다.
+fn expand_globs(args: Vec<String>) -> Vec<String> {
+    let mut expanded = Vec::new();
+
+    for arg in args {
+        // glob 특수문자가 없으면 파일시스템 조회 없이 바로 통과
+        // 이유: 불필요한 glob::glob 호출을 피해 성능 유지
+        if !arg.contains('*') && !arg.contains('?') && !arg.contains('[') {
+            expanded.push(arg);
+            continue;
+        }
+
+        match glob::glob(&arg) {
+            Ok(paths) => {
+                // 유효한 경로만 String으로 변환해 수집
+                // entry가 Err인 경우(권한 없음 등)는 filter_map으로 조용히 건너뜀
+                let matches: Vec<String> = paths
+                    .filter_map(|entry| entry.ok().map(|p| p.to_string_lossy().into_owned()))
+                    .collect();
+
+                if matches.is_empty() {
+                    // 매칭 파일 없음: bash 기본 동작처럼 패턴 원문을 그대로 인자로 전달
+                    // (nullglob 옵션 없이 동작 — 패턴이 사라지지 않음)
+                    expanded.push(arg);
+                } else {
+                    // 매칭된 경로 목록으로 1개 토큰을 N개로 교체
+                    // glob 크레이트는 경로를 알파벳순으로 정렬해 반환함
+                    expanded.extend(matches);
+                }
+            }
+            Err(_) => {
+                // glob 문법 오류(e.g. 닫히지 않은 '[')는 원문 유지
+                expanded.push(arg);
+            }
+        }
+    }
+
+    expanded
+}
+
 fn main() {
     // ─── 시그널 핸들러 등록 ───────────────────────────────────────────────────
 
@@ -137,7 +187,7 @@ fn main() {
                 _ => continue,
             };
 
-            // $VAR, ${VAR}, ~ 형태의 표현식을 실제 값으로 치환(Expansion)
+            // 1단계: $VAR, ${VAR}, ~ 형태의 표현식을 실제 값으로 치환(Expansion)
             // shellexpand::full은 tilde(~)와 환경 변수($VAR/${VAR}) 모두 처리함
             // 정의되지 않은 변수가 있으면 원문 그대로 유지 (에러 무시)
             let parsed_args: Vec<String> = parsed_args
@@ -148,6 +198,11 @@ fn main() {
                         .unwrap_or_else(|_| arg)
                 })
                 .collect();
+
+            // 2단계: glob 패턴(*, ?, []) 전개
+            // shellexpand 이후에 실행해야 ~/*.txt 같은 패턴이 올바르게 처리됨
+            // 이유: tilde가 먼저 절대경로로 바뀌어야 glob이 파일시스템에서 정확히 탐색 가능
+            let parsed_args = expand_globs(parsed_args);
 
             let cmd = parsed_args[0].as_str();
             let args = &parsed_args[1..];
